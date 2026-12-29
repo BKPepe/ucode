@@ -31,7 +31,6 @@
 
 #define WORKER_COUNT 4
 #define ROUND_COUNT  30
-#define CHURN_COUNT  200
 #define SLEEP_MS     3000
 #define WAIT_MS      1500
 
@@ -48,6 +47,8 @@ static pthread_t foreign_thread;
 static pthread_t churn_thread;
 static atomic_int foreign_stop;
 static atomic_int churn_stop;
+static atomic_int churn_count;
+static atomic_int churn_failed;
 
 static const char *worker_code =
 	"{%\n"
@@ -179,12 +180,12 @@ churn_main(void *arg)
 {
 	uc_parse_config_t config;
 	uc_program_t *program;
+	uc_vm_status_t status;
 	uc_vm_t vm;
-	int i;
 
 	(void)arg;
 
-	for (i = 0; i < CHURN_COUNT && !atomic_load(&churn_stop); i++) {
+	while (!atomic_load(&churn_stop)) {
 		config = make_config();
 		memset(&vm, 0, sizeof(vm));
 
@@ -192,13 +193,21 @@ churn_main(void *arg)
 		uc_stdlib_load(uc_vm_scope_get(&vm));
 
 		program = compile_program(&config, churn_code);
+		status = ERROR_COMPILE;
 
 		if (program) {
-			uc_vm_execute(&vm, program, NULL);
+			status = uc_vm_execute(&vm, program, NULL);
 			uc_program_put(program);
 		}
 
 		uc_vm_free(&vm);
+
+		if (status != STATUS_OK) {
+			atomic_store(&churn_failed, 1);
+			break;
+		}
+
+		atomic_fetch_add(&churn_count, 1);
 	}
 
 	return NULL;
@@ -346,6 +355,12 @@ int main(void)
 
 	pthread_join(churn_thread, NULL);
 
+	if (atomic_load(&churn_failed) || atomic_load(&churn_count) == 0) {
+		fprintf(stderr, "signal stress: churn thread failed after %d VMs\n",
+			atomic_load(&churn_count));
+		return 1;
+	}
+
 	for (i = 0; i < WORKER_COUNT; i++) {
 		if (atomic_load(&workers[i].count) != expected) {
 			fprintf(stderr,
@@ -355,8 +370,8 @@ int main(void)
 		}
 	}
 
-	printf("signal stress: %d workers, %d deliveries, %d callbacks each\n",
-	       WORKER_COUNT, expected, expected);
+	printf("signal stress: %d workers, %d deliveries, %d callbacks each, %d other VMs\n",
+	       WORKER_COUNT, expected, expected, atomic_load(&churn_count));
 
 	return 0;
 }

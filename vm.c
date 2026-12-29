@@ -24,6 +24,10 @@
 #include <sched.h>
 #include <pthread.h>
 
+#ifdef __linux__
+# include <sys/syscall.h>
+#endif
+
 #include "ucode/internal/vm.h" /* ISA: I_*, uc_vm_insn_t, __insns */
 #include "ucode/internal/program.h"
 #include "ucode/internal/chunk.h"
@@ -172,12 +176,22 @@ uc_vm_output_exception(uc_vm_t *vm, uc_exception_t *ex);
 _Static_assert(__atomic_always_lock_free(sizeof(unsigned long), 0),
 	"signal bitmaps need atomic operations without a lock");
 
+/* A thread that owns VMs. These objects are never freed, because a forwarded
+ * signal can still be on its way when the last VM of the thread is gone. */
+typedef struct uc_signal_thread {
+	struct uc_signal_thread *next;
+	pthread_t id;
+#ifdef __linux__
+	pid_t tid;
+#endif
+	uc_signal_set_declare(forwarded);
+} uc_signal_thread_t;
+
 typedef struct {
 	uc_vm_t *vm;
-	pthread_t thread;
+	uc_signal_thread_t *thread;
 	uc_signal_set_declare(handler_mask);
 	uc_signal_set_declare(ignore_mask);
-	uc_signal_set_declare(forward_mask);
 } uc_signal_vm_t;
 
 typedef struct {
@@ -189,9 +203,10 @@ static struct {
 	int lock;
 	int readers;
 	uc_signal_registry_t *vms;
+	uc_signal_thread_t *threads;
 } uc_signal_registry;
 
-static void uc_vm_signal_handler(int sig);
+static void uc_vm_signal_handler(int sig, siginfo_t *info, void *ctx);
 
 static size_t
 uc_signal_registry_grow(size_t capacity)
@@ -214,23 +229,43 @@ static uc_signal_registry_t *
 uc_signal_registry_clone(uc_signal_registry_t *curr, size_t capacity)
 {
 	uc_signal_registry_t *next = uc_signal_registry_new(capacity);
-	size_t i, j;
 
-	if (curr) {
-		for (i = 0; i < curr->capacity; i++) {
-			/* vm, thread and the disposition masks are immutable
-			 * while the registry lock is held. */
-			memcpy(&next->vms[i], &curr->vms[i],
-			       offsetof(uc_signal_vm_t, forward_mask));
-
-			/* The signal handler may update forward markers concurrently. */
-			for (j = 0; j < UC_SIGNAL_SET_WORDS; j++)
-				next->vms[i].forward_mask[j] = __atomic_load_n(
-					&curr->vms[i].forward_mask[j], __ATOMIC_SEQ_CST);
-		}
-	}
+	if (curr)
+		memcpy(next->vms, curr->vms, curr->capacity * sizeof(uc_signal_vm_t));
 
 	return next;
+}
+
+static uc_signal_thread_t *
+uc_signal_thread_find(void)
+{
+	uc_signal_thread_t *thread =
+		__atomic_load_n(&uc_signal_registry.threads, __ATOMIC_ACQUIRE);
+	pthread_t self = pthread_self();
+
+	while (thread && thread->id != self)
+		thread = thread->next;
+
+	return thread;
+}
+
+static uc_signal_thread_t *
+uc_signal_thread_ensure(void)
+{
+	uc_signal_thread_t *thread = uc_signal_thread_find();
+
+	if (!thread) {
+		thread = xalloc(sizeof(*thread));
+		thread->id = pthread_self();
+		thread->next = uc_signal_registry.threads;
+		__atomic_store_n(&uc_signal_registry.threads, thread, __ATOMIC_RELEASE);
+	}
+
+#ifdef __linux__
+	__atomic_store_n(&thread->tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELAXED);
+#endif
+
+	return thread;
 }
 
 static size_t
@@ -268,6 +303,14 @@ uc_signal_registry_free_index(uc_signal_registry_t *registry)
 static void
 uc_signal_fork_child(void)
 {
+#ifdef __linux__
+	uc_signal_thread_t *self = uc_signal_thread_find();
+
+	/* The thread has the ID of the new process now. */
+	if (self)
+		__atomic_store_n(&self->tid, getpid(), __ATOMIC_RELAXED);
+#endif
+
 	__atomic_store_n(&uc_signal_registry.readers, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&uc_signal_registry.lock, 0, __ATOMIC_SEQ_CST);
 }
@@ -295,7 +338,7 @@ uc_signal_registry_ensure_vm(uc_signal_registry_t *curr, uc_vm_t *vm,
 
 	*next = uc_signal_registry_clone(curr, capacity);
 	(*next)->vms[index].vm = vm;
-	(*next)->vms[index].thread = pthread_self();
+	(*next)->vms[index].thread = uc_signal_thread_ensure();
 
 	return index;
 }
@@ -395,11 +438,77 @@ uc_signal_install_dispatcher(int sig)
 {
 	struct sigaction sa = { 0 };
 
-	sa.sa_handler = uc_vm_signal_handler;
-	sa.sa_flags = SA_RESTART;
+	sa.sa_sigaction = uc_vm_signal_handler;
+	sa.sa_flags = SA_SIGINFO | SA_RESTART;
 	sigemptyset(&sa.sa_mask);
 
 	return sigaction(sig, &sa, NULL) == 0;
+}
+
+/* The other thread must be able to tell a forwarded signal from all others. On
+ * Linux the signal carries a value for that. The kernel drops the value when
+ * too many signals are pending, and other systems have no such call, so there
+ * is a flag as well. The flag alone is not exact. It stays set when a signal is
+ * ignored or taken by sigwait(), and two signals in a row share it. */
+static void
+uc_signal_forward(uc_signal_thread_t *target, int sig)
+{
+	unsigned long *word = &target->forwarded[UC_SIGNAL_SET_WORD(sig)];
+	int rc;
+
+	__atomic_fetch_or(word, UC_SIGNAL_SET_BIT(sig), __ATOMIC_SEQ_CST);
+
+#ifdef __linux__
+	siginfo_t info = { 0 };
+
+	info.si_code = SI_QUEUE;
+	info.si_value.sival_ptr = &uc_signal_registry;
+
+	rc = syscall(SYS_rt_tgsigqueueinfo, getpid(),
+		__atomic_load_n(&target->tid, __ATOMIC_RELAXED), sig, &info);
+#else
+	rc = pthread_kill(target->id, sig);
+#endif
+
+	if (rc != 0)
+		__atomic_fetch_and(word, ~UC_SIGNAL_SET_BIT(sig), __ATOMIC_SEQ_CST);
+}
+
+typedef enum {
+	UC_SIGNAL_ORIGINAL,
+	UC_SIGNAL_FORWARDED,
+	UC_SIGNAL_UNCERTAIN
+} uc_signal_origin_t;
+
+static uc_signal_origin_t
+uc_signal_get_origin(uc_signal_thread_t *self, int sig, siginfo_t *info)
+{
+	unsigned long bit = UC_SIGNAL_SET_BIT(sig);
+	bool flag;
+
+#ifndef __linux__
+	/* Another process does not forward signals. */
+	if (info->si_pid != 0 && info->si_pid != getpid())
+		return UC_SIGNAL_ORIGINAL;
+#endif
+
+	flag = self && (__atomic_fetch_and(&self->forwarded[UC_SIGNAL_SET_WORD(sig)],
+		~bit, __ATOMIC_SEQ_CST) & bit);
+
+#ifdef __linux__
+	if (info->si_code == SI_QUEUE &&
+	    info->si_value.sival_ptr == &uc_signal_registry)
+		return UC_SIGNAL_FORWARDED;
+
+	/* A forwarded signal that has lost its value looks like a signal from
+	 * outside of the PID namespace. Neither of them has a sender. */
+	if (flag && info->si_code == SI_USER && info->si_pid == 0)
+		return UC_SIGNAL_UNCERTAIN;
+
+	return UC_SIGNAL_ORIGINAL;
+#else
+	return flag ? UC_SIGNAL_FORWARDED : UC_SIGNAL_ORIGINAL;
+#endif
 }
 
 /* sigaction() is process-wide. The dispatcher scans the VM slots and records
@@ -409,17 +518,19 @@ uc_signal_install_dispatcher(int sig)
  *
  * A signal may be delivered to a thread that owns no VM. The originating
  * handler raises the signal in every subscribing VM and forwards the signal
- * with pthread_kill() to the other VM threads, so blocking system calls in
- * those threads are interrupted as well. The target handler sees the
- * per-slot forward marker and only wakes its thread; it does not raise the
- * signal again, which avoids duplicate callbacks. */
+ * to the other VM threads, so blocking system calls in those threads are
+ * interrupted as well. The target handler recognizes a forwarded signal and
+ * only wakes its thread. It does not raise the signal again, which avoids
+ * duplicate callbacks. When it is not certain, it raises the signal, because
+ * no signal may get lost, but does not forward it. Otherwise the threads could
+ * send it to each other forever. */
 static void
-uc_vm_signal_handler(int sig)
+uc_vm_signal_handler(int sig, siginfo_t *info, void *ctx)
 {
 	int saved_errno = errno;
 	uc_signal_registry_t *registry;
-	pthread_t self = pthread_self();
-	bool forwarded = false;
+	uc_signal_origin_t origin;
+	uc_signal_thread_t *self;
 	size_t i, j;
 
 	if (sig <= 0 || sig >= UC_SYSTEM_SIGNAL_COUNT)
@@ -429,23 +540,10 @@ uc_vm_signal_handler(int sig)
 	registry = __atomic_load_n(&uc_signal_registry.vms, __ATOMIC_SEQ_CST);
 
 	if (registry) {
-		/* Detect and clear a forwarded wakeup for this thread. */
-		for (i = 0; i < registry->capacity; i++) {
-			uc_vm_t *vm = registry->vms[i].vm;
-			unsigned long old;
+		self = uc_signal_thread_find();
+		origin = uc_signal_get_origin(self, sig, info);
 
-			if (!vm || registry->vms[i].thread != self)
-				continue;
-
-			old = __atomic_fetch_and(
-				&registry->vms[i].forward_mask[UC_SIGNAL_SET_WORD(sig)],
-				~UC_SIGNAL_SET_BIT(sig), __ATOMIC_SEQ_CST);
-
-			if (old & UC_SIGNAL_SET_BIT(sig))
-				forwarded = true;
-		}
-
-		if (!forwarded) {
+		if (origin != UC_SIGNAL_FORWARDED) {
 			/* Raise the signal in every VM subscribing to it. */
 			for (i = 0; i < registry->capacity; i++) {
 				uc_vm_t *vm = registry->vms[i].vm;
@@ -455,9 +553,9 @@ uc_vm_signal_handler(int sig)
 			}
 
 			/* Forward to every other VM thread, once per thread. */
-			for (i = 0; i < registry->capacity; i++) {
+			for (i = 0; origin == UC_SIGNAL_ORIGINAL && i < registry->capacity; i++) {
 				uc_vm_t *vm = registry->vms[i].vm;
-				pthread_t target = registry->vms[i].thread;
+				uc_signal_thread_t *target = registry->vms[i].thread;
 				bool seen = false;
 
 				if (!vm || target == self ||
@@ -473,20 +571,8 @@ uc_vm_signal_handler(int sig)
 					}
 				}
 
-				if (seen)
-					continue;
-
-				for (j = 0; j < registry->capacity; j++) {
-					uc_vm_t *v = registry->vms[j].vm;
-
-					if (v && registry->vms[j].thread == target &&
-					    uc_signal_set_contains(registry->vms[j].handler_mask, sig))
-						__atomic_fetch_or(
-							&registry->vms[j].forward_mask[UC_SIGNAL_SET_WORD(sig)],
-							UC_SIGNAL_SET_BIT(sig), __ATOMIC_SEQ_CST);
-				}
-
-				pthread_kill(target, sig);
+				if (!seen)
+					uc_signal_forward(target, sig);
 			}
 		}
 	}
@@ -684,8 +770,8 @@ uc_vm_signal_handlers_ensure(uc_vm_t *vm)
 
 	vm->signal.handler = ucv_array_new_length(vm, UC_SYSTEM_SIGNAL_COUNT);
 
-	vm->signal.sa.sa_handler = uc_vm_signal_handler;
-	vm->signal.sa.sa_flags = SA_RESTART;
+	vm->signal.sa.sa_sigaction = uc_vm_signal_handler;
+	vm->signal.sa.sa_flags = SA_SIGINFO | SA_RESTART;
 	sigemptyset(&vm->signal.sa.sa_mask);
 }
 
