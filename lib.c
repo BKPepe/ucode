@@ -4247,6 +4247,46 @@ uc_warn(uc_vm_t *vm, size_t nargs)
 	return uc_print_common(vm, nargs, stderr);
 }
 
+/* Waits for a command until it has ended or the timeout is over. SIGCHLD must
+ * be blocked. It only makes the waiting shorter, because it can also come from
+ * another child, and macOS drops it when there is no handler for it. */
+static bool
+uc_system_timedwait(pid_t cld, int *rc, int64_t tms)
+{
+	struct timespec start, now, ts = { 0 };
+	bool taken = false;
+	sigset_t sigmask;
+	int64_t left;
+	pid_t pid;
+
+	sigemptyset(&sigmask);
+	sigaddset(&sigmask, SIGCHLD);
+	clock_gettime(CLOCK_MONOTONIC, &start);
+
+	while ((pid = waitpid(cld, rc, WNOHANG)) == 0) {
+		clock_gettime(CLOCK_MONOTONIC, &now);
+
+		left = tms - (int64_t)(now.tv_sec - start.tv_sec) * 1000 -
+			(now.tv_nsec - start.tv_nsec) / 1000000;
+
+		if (left <= 0) {
+			kill(cld, SIGKILL);
+			break;
+		}
+
+		ts.tv_nsec = (left < 100 ? left : 100) * 1000000;
+
+		if (sigtimedwait(&sigmask, NULL, &ts) == SIGCHLD)
+			taken = true;
+	}
+
+	/* It may be about a child that somebody else waits for. */
+	if (taken)
+		raise(SIGCHLD);
+
+	return pid > 0;
+}
+
 /**
  * Executes the given command, waits for completion, and returns the resulting
  * exit code.
@@ -4297,7 +4337,6 @@ uc_system(uc_vm_t *vm, size_t nargs)
 	uc_value_t *timeout = uc_fn_arg(1);
 	const char **arglist, *fn;
 	sigset_t sigmask, sigomask;
-	struct timespec ts;
 	size_t i, len;
 	int64_t tms;
 	pid_t cld;
@@ -4373,33 +4412,14 @@ uc_system(uc_vm_t *vm, size_t nargs)
 		break;
 
 	default:
-		if (tms > 0) {
-			ts.tv_sec = tms / 1000;
-			ts.tv_nsec = (tms % 1000) * 1000000;
+		if (tms <= 0 || !uc_system_timedwait(cld, &rc, tms)) {
+			while (waitpid(cld, &rc, 0) < 0) {
+				if (errno == EINTR)
+					continue;
 
-			while (1) {
-				if (sigtimedwait(&sigmask, NULL, &ts) < 0) {
-					if (errno == EINTR)
-						continue;
-
-					if (errno != EAGAIN) {
-						fn = "sigtimedwait";
-						goto fail;
-					}
-
-					kill(cld, SIGKILL);
-				}
-
-				break;
+				fn = "waitpid";
+				goto fail;
 			}
-		}
-
-		while (waitpid(cld, &rc, 0) < 0) {
-			if (errno == EINTR)
-				continue;
-
-			fn = "waitpid";
-			goto fail;
 		}
 
 		if (tms > 0)

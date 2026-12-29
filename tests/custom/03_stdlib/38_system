@@ -172,3 +172,45 @@ wait
 -- Expect stdout --
 wait completed
 -- End --
+
+
+The timeout must also work when another child process ends in the meantime.
+
+-- Testcase --
+{%
+	import { popen } from "fs";
+
+	let proc = popen("sleep 1");
+
+	printf("%d\n", system("exec sleep 5", 2000));
+	proc.close();
+%}
+-- End --
+
+-- Expect stdout --
+-9
+-- End --
+
+
+The end of the other child process must not go unnoticed.
+
+-- Testcase --
+{%
+	import { popen } from "fs";
+
+	let ended = false;
+
+	signal("CHLD", () => ended = true);
+
+	let proc = popen("sleep 1");
+
+	printf("%d\n", system("exec sleep 2", 5000));
+	printf("%s\n", ended);
+	proc.close();
+%}
+-- End --
+
+-- Expect stdout --
+0
+true
+-- End --
