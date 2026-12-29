@@ -263,6 +263,15 @@ uc_signal_registry_free_index(uc_signal_registry_t *registry)
 	return SIZE_MAX;
 }
 
+/* A child has only the thread that called fork(). The others will never leave
+ * the signal handler or release the lock there. */
+static void
+uc_signal_fork_child(void)
+{
+	__atomic_store_n(&uc_signal_registry.readers, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&uc_signal_registry.lock, 0, __ATOMIC_SEQ_CST);
+}
+
 static size_t
 uc_signal_registry_ensure_vm(uc_signal_registry_t *curr, uc_vm_t *vm,
                              uc_signal_registry_t **next)
@@ -276,6 +285,7 @@ uc_signal_registry_ensure_vm(uc_signal_registry_t *curr, uc_vm_t *vm,
 	if (index == SIZE_MAX) {
 		if (!curr) {
 			index = 0;
+			pthread_atfork(NULL, NULL, uc_signal_fork_child);
 		}
 		else {
 			index = capacity;
